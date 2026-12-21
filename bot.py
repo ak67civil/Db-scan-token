@@ -1,4 +1,5 @@
-"""Telegram bot that extracts bot tokens and channel IDs from a JSON export."""
+"""Telegram bot: scans a JSON export for bot tokens and channel IDs, and
+builds channel invite links from a token and a list of channel IDs."""
 
 import asyncio
 import logging
@@ -8,7 +9,9 @@ import re
 import tempfile
 import time
 
+import aiohttp
 from pyrogram import Client, filters
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 
 logging.basicConfig(level=logging.INFO)
 logging.getLogger("pyrogram").setLevel(logging.WARNING)
@@ -19,7 +22,10 @@ API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_ID = int(os.environ["OWNER_ID"])
 
-MAX_FILE_MB = 100
+MAX_FILE_MB = 100          # Upload limit for a file sent to the bot.
+INLINE_MAX = 10            # Up to this many result lines are shown as a message.
+REQUEST_DELAY = 0.1        # Pause between invite-link calls, to respect limits.
+API_BASE = "https://api.telegram.org"
 
 TOKEN_RE = re.compile(rb"(?<!\d)\d{6,12}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])")
 CHANNEL_RE = re.compile(rb"(?<!\d)-100\d{10}(?!\d)")
@@ -31,20 +37,25 @@ app = Client(
     bot_token=BOT_TOKEN,
     in_memory=True,
 )
-scan_lock = asyncio.Lock()
+
+job_lock = asyncio.Lock()  # Only one heavy job runs at a time.
+pending = {}               # Per-user state for the /join_link flow.
 
 
-def scan_file(path):
-    """Return unique bot tokens and channel IDs in order of appearance."""
-    with open(path, "rb") as file:
-        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
-            tokens = dict.fromkeys(m.group().decode() for m in TOKEN_RE.finditer(data))
-            channels = dict.fromkeys(m.group().decode() for m in CHANNEL_RE.finditer(data))
-    return list(tokens), list(channels)
+# ----------------------------- Extraction ---------------------------------
+
+def extract_tokens(data):
+    """Return unique bot tokens in order of appearance."""
+    return list(dict.fromkeys(m.group().decode() for m in TOKEN_RE.finditer(data)))
+
+
+def extract_channels(data):
+    """Return unique channel IDs in order of appearance."""
+    return list(dict.fromkeys(m.group().decode() for m in CHANNEL_RE.finditer(data)))
 
 
 def write_report(path, tokens, channels):
-    """Write the scan results to a text file."""
+    """Write the JSON-scan results to a text file."""
     lines = [f"BOT TOKENS ({len(tokens)})", "-" * 40]
     lines += tokens or ["None found"]
     lines += ["", f"CHANNEL IDS ({len(channels)})", "-" * 40]
@@ -53,68 +64,254 @@ def write_report(path, tokens, channels):
         file.write("\n".join(lines) + "\n")
 
 
+def scan_file(path):
+    """Scan a JSON file and return its bot tokens and channel IDs."""
+    with open(path, "rb") as file:
+        with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return extract_tokens(data), extract_channels(data)
+
+
+async def read_document(message):
+    """Download a sent document and return its raw bytes."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "input")
+        saved = await message.download(file_name=path)
+        if not saved:
+            raise RuntimeError("Download failed")
+        with open(saved, "rb") as file:
+            return file.read()
+
+
+# --------------------------- Invite-link job -------------------------------
+
+async def api_call(session, token, method, params=None):
+    """Call one Telegram Bot API method. Returns (ok, result_or_error)."""
+    url = f"{API_BASE}/bot{token}/{method}"
+    for _ in range(2):  # One retry, used only for rate limiting.
+        try:
+            async with session.post(url, json=params or {}) as response:
+                payload = await response.json()
+        except Exception as error:
+            return False, str(error)
+        if payload.get("ok"):
+            return True, payload["result"]
+        if payload.get("error_code") == 429:
+            retry_after = payload.get("parameters", {}).get("retry_after", 1)
+            await asyncio.sleep(retry_after + 0.5)
+            continue
+        return False, payload.get("description", "unknown error")
+    return False, "rate limited"
+
+
+async def build_links(status, token, channels):
+    """Create an invite link for each channel. Returns (username, working, failed)."""
+    async with aiohttp.ClientSession() as session:
+        ok, me = await api_call(session, token, "getMe")
+        if not ok:
+            return None, [], []
+
+        working, failed = [], []
+        total = len(channels)
+        last_update = 0.0
+
+        for index, channel_id in enumerate(channels, start=1):
+            ok, result = await api_call(
+                session, token, "createChatInviteLink", {"chat_id": int(channel_id)}
+            )
+            if ok and isinstance(result, dict) and result.get("invite_link"):
+                working.append((channel_id, result["invite_link"]))
+            else:
+                failed.append(channel_id)
+
+            if time.monotonic() - last_update > 4:
+                last_update = time.monotonic()
+                try:
+                    await status.edit_text(
+                        f"Processing channels: {index}/{total}\n"
+                        f"Working: {len(working)}  Failed: {len(failed)}"
+                    )
+                except Exception:
+                    pass  # A failed progress update must not stop the job.
+
+            await asyncio.sleep(REQUEST_DELAY)
+
+        return me.get("username"), working, failed
+
+
+async def deliver(message, title, lines, filename):
+    """Send results inline when short, otherwise as a text file."""
+    if not lines:
+        return
+    if len(lines) <= INLINE_MAX:
+        await message.reply_text(title + "\n" + "\n".join(lines))
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, filename)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+        await message.reply_document(path, caption=title)
+
+
+async def run_join_link(message, token, channels):
+    """Run the full invite-link job for one token and channel list."""
+    status = await message.reply_text("Validating the bot token...", quote=True)
+    try:
+        async with job_lock:
+            username, working, failed = await build_links(status, token, channels)
+
+        if username is None and not working and not failed:
+            await status.edit_text(
+                "The bot token is invalid or Telegram rejected it. Please check and try again."
+            )
+            return
+
+        bot_name = f"@{username}" if username else "the bot"
+        await status.edit_text(
+            f"Done. Processed {len(working) + len(failed)} channels with {bot_name}.\n"
+            f"Working: {len(working)}\n"
+            f"Failed (bot not admin or no rights): {len(failed)}"
+        )
+
+        await deliver(
+            message,
+            f"WORKING INVITE LINKS ({len(working)})",
+            [f"{cid} -> {link}" for cid, link in working],
+            "invite_links.txt",
+        )
+        await deliver(
+            message,
+            f"FAILED CHANNEL IDS ({len(failed)})",
+            failed,
+            "failed_ids.txt",
+        )
+    except Exception:
+        log.exception("Join-link job failed")
+        await status.edit_text("The job failed. Please try again.")
+
+
+# ------------------------------ Handlers -----------------------------------
+
 @app.on_message(filters.private & filters.user(OWNER_ID) & filters.command("start"))
 async def start_handler(_, message):
+    pending.pop(message.from_user.id, None)
     await message.reply_text(
-        "Send me a JSON file exported from your database.\n\n"
-        "I will scan it and return all bot tokens and channel IDs in a text file."
+        "Available actions:\n\n"
+        "1. Send a .json file to extract all bot tokens and channel IDs.\n"
+        "2. Use /join_link to build channel invite links from a token and channel IDs."
     )
+
+
+@app.on_message(filters.private & filters.user(OWNER_ID) & filters.command("join_link"))
+async def join_link_handler(_, message):
+    pending.pop(message.from_user.id, None)
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Token + IDs in one file", callback_data="jl:combined")],
+            [InlineKeyboardButton("Only channel IDs (I will send the token)", callback_data="jl:separate")],
+        ]
+    )
+    await message.reply_text("Choose how you want to provide the data:", reply_markup=keyboard)
+
+
+@app.on_callback_query(filters.user(OWNER_ID))
+async def callback_handler(_, query):
+    user_id = query.from_user.id
+    if query.data == "jl:combined":
+        pending[user_id] = {"await": "combined_file"}
+        await query.message.edit_text(
+            "Send a .txt file with the bot token on the first line and the channel IDs below it."
+        )
+    elif query.data == "jl:separate":
+        pending[user_id] = {"await": "token"}
+        await query.message.edit_text("Send the bot token as a text message.")
+    await query.answer()
 
 
 @app.on_message(filters.private & filters.user(OWNER_ID) & filters.document)
 async def document_handler(_, message):
+    user_id = message.from_user.id
+    state = pending.get(user_id)
     document = message.document
-    if not (document.file_name or "").lower().endswith(".json"):
-        await message.reply_text("Unsupported file type. Please send a .json file.")
-        return
-    if not document.file_size:
-        await message.reply_text("This file is empty.")
-        return
-    if document.file_size > MAX_FILE_MB * 1024 * 1024:
+
+    if document.file_size and document.file_size > MAX_FILE_MB * 1024 * 1024:
         await message.reply_text(f"File is too large. The limit is {MAX_FILE_MB} MB.")
         return
 
-    status = await message.reply_text("File received. Waiting to start...", quote=True)
-    last_update = 0.0
+    # Join-link flow: a file is expected as combined input or as the channel-ID list.
+    if state and state["await"] in ("combined_file", "ids"):
+        data = await read_document(message)
+        channels = extract_channels(data)
 
-    async def progress(current, total):
-        nonlocal last_update
-        if time.monotonic() - last_update < 5:
+        if state["await"] == "combined_file":
+            tokens = extract_tokens(data)
+            if not tokens:
+                await message.reply_text("No bot token found in the file. Please send it again.")
+                return
+            token = tokens[0]
+        else:
+            token = state["token"]
+
+        pending.pop(user_id, None)
+        if not channels:
+            await message.reply_text("No channel IDs found in the file.")
             return
-        last_update = time.monotonic()
-        try:
-            await status.edit_text(f"Downloading: {current * 100 // total}%")
-        except Exception:
-            pass  # A failed progress update must not stop the download.
+        await run_join_link(message, token, channels)
+        return
 
+    # Default flow: scan a JSON export.
+    if not (document.file_name or "").lower().endswith(".json"):
+        await message.reply_text("Send a .json file to scan, or use /join_link.")
+        return
+
+    status = await message.reply_text("File received. Scanning...", quote=True)
     try:
-        # Process one file at a time; temporary files are removed automatically.
-        async with scan_lock:
+        async with job_lock:
             with tempfile.TemporaryDirectory() as folder:
                 source = os.path.join(folder, "input.json")
                 report = os.path.join(folder, "scan_result.txt")
-
-                saved = await message.download(file_name=source, progress=progress)
+                saved = await message.download(file_name=source)
                 if not saved:
                     raise RuntimeError("Download failed")
-
-                await status.edit_text("Scanning the file...")
                 tokens, channels = await asyncio.to_thread(scan_file, saved)
                 write_report(report, tokens, channels)
-
                 await message.reply_document(
                     report,
-                    caption=(
-                        "Scan complete\n\n"
-                        f"Bot tokens: {len(tokens)}\n"
-                        f"Channel IDs: {len(channels)}"
-                    ),
+                    caption=f"Scan complete\n\nBot tokens: {len(tokens)}\nChannel IDs: {len(channels)}",
                     quote=True,
                 )
         await status.delete()
     except Exception:
         log.exception("Scan failed")
         await status.edit_text("The scan failed. Please send the file again.")
+
+
+@app.on_message(filters.private & filters.user(OWNER_ID) & filters.text)
+async def text_handler(_, message):
+    if message.text.startswith("/"):
+        return  # Commands are handled elsewhere.
+
+    user_id = message.from_user.id
+    state = pending.get(user_id)
+    if not state:
+        return
+
+    if state["await"] == "token":
+        tokens = extract_tokens(message.text.encode())
+        if not tokens:
+            await message.reply_text("That does not look like a valid bot token. Please send it again.")
+            return
+        pending[user_id] = {"await": "ids", "token": tokens[0]}
+        await message.reply_text(
+            "Token received. Now send the channel IDs as a .txt file, or a single ID as text."
+        )
+    elif state["await"] == "ids":
+        channels = extract_channels(message.text.encode())
+        if not channels:
+            await message.reply_text("No valid channel IDs found. Please send them again.")
+            return
+        token = state["token"]
+        pending.pop(user_id, None)
+        await run_join_link(message, token, channels)
 
 
 if __name__ == "__main__":
